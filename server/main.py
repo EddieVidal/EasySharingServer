@@ -13,6 +13,9 @@ inatividade do plano free.
 Os bytes dos arquivos em si ficam no Backblaze B2 (compatível com S3), em vez do
 Supabase Storage, porque o plano free do Supabase Storage trava em 50MB por arquivo
 e o B2 não tem esse teto (10GB grátis, sem exigir cartão de crédito).
+
+Upload e download são feitos em streaming (sem carregar o arquivo inteiro na RAM),
+para caber no limite de memória do plano free.
 """
 
 import os
@@ -23,6 +26,7 @@ import shutil
 import string
 import secrets
 import asyncio
+import tempfile
 import threading
 import traceback
 from pathlib import Path
@@ -32,7 +36,7 @@ import httpx
 import boto3
 from botocore.config import Config
 from fastapi import FastAPI, UploadFile, File, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 from pydantic import BaseModel
@@ -128,23 +132,29 @@ def _get_r2_client():
     return _r2_client
 
 
-async def _r2_upload(path: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+async def _r2_upload_stream(path: str, fileobj, content_type: str = "application/octet-stream") -> None:
+    """Envia o arquivo em blocos (multipart automático do boto3), sem carregar tudo na RAM."""
     client = _get_r2_client()
 
     def _put():
-        client.put_object(Bucket=B2_BUCKET_NAME, Key=path, Body=data, ContentType=content_type)
+        client.upload_fileobj(
+            fileobj,
+            B2_BUCKET_NAME,
+            path,
+            ExtraArgs={"ContentType": content_type},
+        )
 
     await asyncio.to_thread(_put)
 
 
-async def _r2_download(path: str) -> bytes:
+async def _r2_download_to_file(path: str, dest: str) -> None:
+    """Baixa o arquivo do B2 direto para um arquivo temporário no disco."""
     client = _get_r2_client()
 
-    def _get() -> bytes:
-        resp = client.get_object(Bucket=B2_BUCKET_NAME, Key=path)
-        return resp["Body"].read()
+    def _get():
+        client.download_file(B2_BUCKET_NAME, path, dest)
 
-    return await asyncio.to_thread(_get)
+    await asyncio.to_thread(_get)
 
 
 async def _r2_delete(path: str) -> None:
@@ -248,10 +258,13 @@ def _load_metadata() -> dict:
 
 def _save_metadata(data: dict) -> None:
     METADATA_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 # ==================================================================
 # GERENCIAMENTO DE GRUPOS (INSERIR AQUI)
 # ==================================================================
 GROUPS_FILE = STORAGE_DIR / "_groups.json"
+
 
 def _load_groups() -> dict:
     if GROUPS_FILE.exists():
@@ -261,28 +274,31 @@ def _load_groups() -> dict:
             return {}
     return {}
 
+
 def _save_groups(data: dict) -> None:
     GROUPS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
 
 # Schema para criação de grupo
 class CreateGroupRequest(BaseModel):
     group_name: str
     members: list[str]  # Ex: ["USER-AAAA", "USER-BBBB"]
 
+
 # Endpoints HTTP para Grupos
 @app.post("/groups")
 def create_group(req: CreateGroupRequest):
     if not req.group_name.strip() or len(req.members) < 2:
         raise HTTPException(status_code=400, detail="Nome do grupo inválido ou menos de 2 membros.")
-    
+
     with _lock:
         groups = _load_groups()
         group_id = "GROUP-" + secrets.token_hex(6).upper()
         # Gera uma chave simétrica aleatória de 32 bytes para o grupo (em Base64)
         group_key = base64.b64encode(os.urandom(32)).decode("ascii")
-        
+
         normalized_members = list(set([m.strip().upper() for m in req.members]))
-        
+
         groups[group_id] = {
             "group_id": group_id,
             "name": req.group_name.strip(),
@@ -293,15 +309,16 @@ def create_group(req: CreateGroupRequest):
         _save_groups(groups)
     return groups[group_id]
 
+
 @app.get("/groups/{user_id}")
 def get_user_groups(user_id: str):
     user_id = user_id.strip().upper()
     groups = _load_groups()
     user_groups = [
         {
-            "group_id": g_id, 
-            "name": g_info["name"], 
-            "key": g_info["key"], 
+            "group_id": g_id,
+            "name": g_info["name"],
+            "key": g_info["key"],
             "members": g_info["members"]
         }
         for g_id, g_info in groups.items()
@@ -309,6 +326,7 @@ def get_user_groups(user_id: str):
     ]
     return user_groups
 # ==================================================================
+
 
 def _generate_code(existing: dict) -> str:
     while True:
@@ -685,8 +703,11 @@ async def upload_file(file: UploadFile = File(...)):
     if not B2_ENABLED:
         raise HTTPException(status_code=500, detail="Backblaze B2 não configurado no servidor")
 
-    contents = await file.read()
-    size = len(contents)
+    # Mede o tamanho sem carregar o arquivo na memória
+    file.file.seek(0, os.SEEK_END)
+    size = file.file.tell()
+    file.file.seek(0)
+
     if size > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=413,
@@ -706,7 +727,7 @@ async def upload_file(file: UploadFile = File(...)):
     storage_path = f"{code}/{file.filename}"
 
     try:
-        await _r2_upload(storage_path, contents)
+        await _r2_upload_stream(storage_path, file.file)
     except Exception as exc:
         print(f"[upload] falha ao enviar para o B2 (code={code}): {exc}")
         traceback.print_exc()
@@ -757,24 +778,35 @@ async def download_file(code: str):
     if not info:
         raise HTTPException(status_code=404, detail="Código não encontrado ou expirado")
 
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".dl")
+    tmp.close()
+
     try:
-        data = await _r2_download(info["storage_path"])
+        await _r2_download_to_file(info["storage_path"], tmp.name)
     except Exception as exc:
         print(f"[download] erro ao buscar arquivo no B2 (code={code}): {exc}")
+        try:
+            os.remove(tmp.name)
+        except OSError:
+            pass
         raise HTTPException(status_code=404, detail="Arquivo não encontrado no servidor")
 
     async def cleanup_after_download():
+        # Remove sempre o arquivo temporário local
+        try:
+            os.remove(tmp.name)
+        except OSError:
+            pass
+        # Remove do B2 e da tabela só se a flag estiver ligada
         if DELETE_AFTER_DOWNLOAD:
             await _r2_delete(info["storage_path"])
             await _file_metadata_delete(code)
 
-    background = BackgroundTask(cleanup_after_download) if DELETE_AFTER_DOWNLOAD else None
-
-    return Response(
-        content=data,
+    return FileResponse(
+        path=tmp.name,
+        filename=info["filename"],
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{info["filename"]}"'},
-        background=background,
+        background=BackgroundTask(cleanup_after_download),
     )
 
 
